@@ -8,28 +8,19 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-import re
-import io
-import warnings
-warnings.filterwarnings('ignore')
-
-# ML Libraries
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import (accuracy_score, f1_score, precision_score,
-                              recall_score, roc_auc_score, confusion_matrix)
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.preprocessing import LabelEncoder
-from sklearn.impute import SimpleImputer
-from imblearn.over_sampling import SMOTE
-import xgboost as xgb
+from ml_pipeline import (
+    RED_FLAGS,
+    analyze_csv,
+    clean_text,
+    detect_target,
+    load_csv,
+    predict_jobs,
+)
 
 # Visualization
 import matplotlib.pyplot as plt
 import matplotlib
 import seaborn as sns
-from matplotlib.gridspec import GridSpec
 
 # ─────────────────────────────────────────────
 #  PAGE CONFIG  (must be first Streamlit call)
@@ -169,160 +160,6 @@ plt.rcParams.update({
     'font.family':      'monospace',
 })
 
-# ─────────────────────────────────────────────
-#  CONSTANTS
-# ─────────────────────────────────────────────
-RED_FLAGS = [
-    'earn money', 'work from home', 'no experience', 'unlimited income',
-    'make money fast', 'click here', 'wire transfer', 'western union',
-    'money order', 'no investment', 'be your own boss', 'residual income',
-    'mlm', 'pyramid', 'guaranteed income', 'whatsapp', 'telegram',
-    'extra income', 'registration fee', 'training fee', 'deposit required',
-    'urgent requirement', '100% genuine', 'no qualification needed',
-    'part time', 'work at home', 'home based'
-]
-
-# ─────────────────────────────────────────────
-#  HELPER FUNCTIONS
-# ─────────────────────────────────────────────
-
-def clean_text(text):
-    """Remove HTML, URLs, punctuation; lowercase."""
-    if pd.isna(text):
-        return ''
-    text = str(text).lower()
-    text = re.sub(r'<.*?>', ' ', text)
-    text = re.sub(r'http\S+|www\.\S+', ' ', text)
-    text = re.sub(r'[^a-z0-9\s]', ' ', text)
-    return re.sub(r'\s+', ' ', text).strip()
-
-
-def detect_target(df):
-    """Auto-detect the label/fraud column."""
-    for c in ['fraudulent', 'fake', 'is_fake', 'label', 'fraud', 'is_fraud', 'target']:
-        if c in df.columns:
-            return c
-    return None
-
-
-def engineer_features(df):
-    """Create all ML features from raw dataframe."""
-    text_cols = ['title', 'company_profile', 'description',
-                 'requirements', 'benefits', 'location']
-    avail = [c for c in text_cols if c in df.columns]
-    df['_text'] = df[avail].fillna('').agg(' '.join, axis=1).apply(clean_text)
-
-    df['feat_len']        = df['_text'].apply(len)
-    df['feat_words']      = df['_text'].apply(lambda x: len(x.split()))
-    df['feat_exclaim']    = df['_text'].apply(lambda x: x.count('!'))
-    df['feat_digit_ratio']= df['_text'].apply(lambda x: sum(c.isdigit() for c in x)/max(len(x),1))
-    df['feat_unique_ratio']= df['_text'].apply(lambda x: len(set(x.split()))/max(len(x.split()),1))
-    df['feat_red_flags']  = df['_text'].apply(lambda x: sum(f in x for f in RED_FLAGS))
-
-    # Binary flags
-    for col in ['telecommuting', 'has_company_logo', 'has_questions']:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0).astype(int)
-        else:
-            df[col] = 0
-
-    # Encode categoricals
-    for col in ['employment_type', 'required_experience', 'required_education']:
-        if col in df.columns:
-            df[col + '_enc'] = LabelEncoder().fit_transform(df[col].astype(str).fillna('Unknown'))
-
-    return df
-
-
-def build_X(df):
-    """Assemble feature matrix: structured + TF-IDF."""
-    struct_cols = ([c for c in df.columns if c.startswith('feat_')] +
-                   ['telecommuting', 'has_company_logo', 'has_questions'] +
-                   [c for c in df.columns if c.endswith('_enc')])
-    struct_cols = [c for c in struct_cols if c in df.columns]
-
-    tfidf = TfidfVectorizer(max_features=300, ngram_range=(1, 2),
-                            min_df=2, sublinear_tf=True)
-    X_text = tfidf.fit_transform(df['_text']).toarray()
-
-    X_struct = df[struct_cols].fillna(0).values
-    X = np.hstack([X_struct, X_text])
-    X = SimpleImputer(strategy='mean').fit_transform(X)
-    feat_names = struct_cols + [f'tfidf_{i}' for i in range(X_text.shape[1])]
-    return X, feat_names, tfidf
-
-
-@st.cache_data(show_spinner=False)
-def run_pipeline(file_bytes):
-    """Full ML pipeline — cached so it doesn't re-run on widget interaction."""
-    df = pd.read_csv(io.BytesIO(file_bytes))
-    target = detect_target(df)
-    df = engineer_features(df)
-    X, feat_names, tfidf = build_X(df)
-
-    if target:
-        y = pd.to_numeric(df[target], errors='coerce').fillna(0).astype(int).values
-
-        # Balance with SMOTE
-        try:
-            sm = SMOTE(random_state=42, k_neighbors=min(5, max(y.sum()-1, 1)))
-            X_res, y_res = sm.fit_resample(X, y)
-        except Exception:
-            X_res, y_res = X, y
-
-        X_tr, X_te, y_tr, y_te = train_test_split(
-            X_res, y_res, test_size=0.2, random_state=42, stratify=y_res)
-
-        # Train 4 models
-        scale = (y_tr == 0).sum() / max((y_tr == 1).sum(), 1)
-        models = {
-            'Random Forest':      RandomForestClassifier(n_estimators=200, max_depth=10, random_state=42, class_weight='balanced'),
-            'XGBoost':            xgb.XGBClassifier(n_estimators=200, max_depth=6, learning_rate=0.1, scale_pos_weight=scale, random_state=42, use_label_encoder=False, eval_metric='logloss', verbosity=0),
-            'Logistic Regression':LogisticRegression(max_iter=1000, class_weight='balanced', random_state=42),
-            'Gradient Boosting':  GradientBoostingClassifier(n_estimators=150, max_depth=5, random_state=42),
-        }
-
-        results = {}
-        for name, m in models.items():
-            m.fit(X_tr, y_tr)
-            yp = m.predict(X_te)
-            results[name] = {
-                'model':     m,
-                'accuracy':  accuracy_score(y_te, yp),
-                'f1':        f1_score(y_te, yp, zero_division=0),
-                'precision': precision_score(y_te, yp, zero_division=0),
-                'recall':    recall_score(y_te, yp, zero_division=0),
-                'roc_auc':   roc_auc_score(y_te, m.predict_proba(X_te)[:, 1]),
-                'preds':     yp,
-                'proba':     m.predict_proba(X_te)[:, 1],
-                'cm':        confusion_matrix(y_te, yp),
-            }
-
-        best = max(results, key=lambda k: results[k]['f1'])
-        best_model = results[best]['model']
-
-        df['PREDICTION']       = best_model.predict(X)
-        df['FAKE_PROBABILITY'] = (best_model.predict_proba(X)[:, 1] * 100).round(1)
-        df['VERDICT']          = df['PREDICTION'].map({0: '✅ REAL', 1: '🚨 FAKE'})
-
-        return df, results, best, feat_names, target, True
-
-    else:
-        # Rule-based fallback
-        scores = (
-            df['feat_red_flags'] * 20 +
-            df['feat_exclaim'].clip(0, 5) * 8 +
-            (df['feat_len'] < 200).astype(int) * 30 +
-            (df['has_company_logo'] == 0).astype(int) * 20
-        ).clip(0, 100)
-
-        df['FAKE_PROBABILITY'] = scores.round(1)
-        df['PREDICTION']       = (scores >= 40).astype(int)
-        df['VERDICT']          = df['PREDICTION'].map({0: '✅ REAL', 1: '🚨 FAKE'})
-
-        return df, None, None, feat_names, target, False
-
-
 def make_sample_csv():
     """Generate a demo CSV for download."""
     np.random.seed(42)
@@ -358,6 +195,11 @@ def make_sample_csv():
     return df.to_csv(index=False).encode()
 
 
+@st.cache_data(show_spinner=False)
+def train_uploaded_csv(file_bytes):
+    return analyze_csv(file_bytes)
+
+
 # ═════════════════════════════════════════════
 #  SIDEBAR
 # ═════════════════════════════════════════════
@@ -387,7 +229,7 @@ with st.sidebar:
     • <code style='color:#BD93F9;'>requirements</code> — Requirements<br>
     • <code style='color:#BD93F9;'>company_profile</code> — Company info<br>
     • <code style='color:#2ED573;'>fraudulent</code> — 0=Real, 1=Fake<br>
-    <span style='color:#FFA502;font-size:0.72rem;'>*(fraudulent column is optional)*</span>
+    <span style='color:#FFA502;font-size:0.72rem;'>*(required for training; otherwise a trained model is needed)*</span>
     </div>
     """, unsafe_allow_html=True)
 
@@ -396,7 +238,7 @@ with st.sidebar:
     st.markdown("""
     <div style='font-size:0.78rem;color:#8B949E;line-height:1.9;'>
     • Random Forest<br>• XGBoost<br>• Logistic Regression<br>
-    • Gradient Boosting<br>• TF-IDF NLP<br>• SMOTE Balancing
+    • Gradient Boosting<br>• TF-IDF NLP<br>• Class weighting
     </div>
     """, unsafe_allow_html=True)
 
@@ -450,7 +292,7 @@ st.markdown("""
       TF-IDF NLP</span>
     <span style='background:rgba(255,71,87,0.15);color:#FF4757;border:1px solid rgba(255,71,87,0.3);
                  border-radius:20px;padding:3px 12px;font-size:0.72rem;margin:3px;display:inline-block;'>
-      SMOTE Balancing</span>
+      Class-Weighted Models</span>
   </div>
 </div>
 """, unsafe_allow_html=True)
@@ -476,167 +318,175 @@ with tab1:
 
     if uploaded:
         file_bytes = uploaded.read()
+        try:
+            target_col = detect_target(load_csv(file_bytes))
+            with st.spinner("🤖 Running the fitted ML pipeline..."):
+                if target_col:
+                    analysis = train_uploaded_csv(file_bytes)
+                    st.session_state["trained_bundle"] = analysis["bundle"]
+                else:
+                    analysis = analyze_csv(
+                        file_bytes,
+                        st.session_state.get("trained_bundle"),
+                    )
+        except ValueError as error:
+            st.error(str(error))
+        else:
+            df_out = analysis["predictions"]
+            total = len(df_out)
+            fake_cnt = int((df_out["PREDICTION"] == 1).sum())
+            real_cnt = total - fake_cnt
+            high_risk = int((df_out["FAKE_JOB_RISK_SCORE"] >= 70).sum())
+            labeled = analysis["holdout_metrics"] is not None
 
-        with st.spinner("🤖 Running AI analysis... (30–90 sec for large files)"):
-            df_out, ml_results, best_name, feat_names, target_col, supervised = run_pipeline(file_bytes)
+            if labeled:
+                metrics = analysis["holdout_metrics"]
+                st.success(
+                    f"🏆 Selected by training cross-validation F1: "
+                    f"**{analysis['best_name']}** (`{analysis['cv_f1'][analysis['best_name']]:.3f}`). "
+                    f"Metrics below are from the untouched holdout test set."
+                )
+                metric_columns = st.columns(6)
+                for column, label, key in zip(
+                    metric_columns,
+                    ("Accuracy", "Precision", "Recall", "F1-score", "ROC-AUC", "Average Precision"),
+                    ("accuracy", "precision", "recall", "f1", "roc_auc", "average_precision"),
+                ):
+                    column.metric(f"Holdout {label}", f"{metrics[key]:.3f}")
 
-        # ── SUMMARY METRICS ──
-        total     = len(df_out)
-        fake_cnt  = (df_out['PREDICTION'] == 1).sum()
-        real_cnt  = (df_out['PREDICTION'] == 0).sum()
-        high_risk = (df_out['FAKE_PROBABILITY'] >= 70).sum()
+                with st.expander("📊 Model comparison — mean training CV F1", expanded=True):
+                    leaderboard = pd.DataFrame(
+                        [
+                            {"Model": name, "Mean CV F1": f"{score:.3f}"}
+                            for name, score in sorted(
+                                analysis["cv_f1"].items(),
+                                key=lambda item: item[1],
+                                reverse=True,
+                            )
+                        ]
+                    )
+                    st.dataframe(leaderboard, use_container_width=True, hide_index=True)
 
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("📋 Total Listings",  f"{total:,}")
-        c2.metric("✅ Real Jobs",        f"{real_cnt:,}")
-        c3.metric("🚨 Fake Jobs",        f"{fake_cnt:,}",   f"{fake_cnt/total*100:.1f}% of total")
-        c4.metric("⚠️ High Risk (>70%)", f"{high_risk:,}")
-
-        # ── BEST MODEL BADGE ──
-        if supervised and ml_results:
-            bd = ml_results[best_name]
-            st.success(f"🏆 Best Model: **{best_name}** — F1: `{bd['f1']:.3f}` | AUC: `{bd['roc_auc']:.3f}` | Accuracy: `{bd['accuracy']:.3f}`")
-
-            # ── MODEL LEADERBOARD ──
-            with st.expander("📊 Model Leaderboard — click to expand", expanded=True):
-                rows = []
-                medals = ['🥇','🥈','🥉','🏅']
-                for i, (nm, d) in enumerate(sorted(ml_results.items(), key=lambda x: x[1]['f1'], reverse=True)):
-                    rows.append({
-                        'Rank': medals[i] if i < 4 else '',
-                        'Model': nm,
-                        'Accuracy': f"{d['accuracy']:.3f}",
-                        'F1 Score': f"{d['f1']:.3f}",
-                        'Precision': f"{d['precision']:.3f}",
-                        'Recall': f"{d['recall']:.3f}",
-                        'AUC-ROC': f"{d['roc_auc']:.3f}",
-                    })
-                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-
-            # ── CHARTS ──
-            with st.expander("📈 Visual Analysis Charts", expanded=True):
-                chart_col1, chart_col2 = st.columns(2)
-
-                # Chart 1: Class distribution
-                with chart_col1:
-                    fig, ax = plt.subplots(figsize=(5, 3.5), facecolor=C['bg'])
-                    if target_col and target_col in df_out.columns:
-                        counts = df_out[target_col].value_counts()
-                        labels_map = {0: 'REAL', 1: 'FAKE'}
-                        bar_colors = [C['green'] if k==0 else C['red'] for k in counts.index]
-                        ax.bar([labels_map.get(k,str(k)) for k in counts.index],
-                               counts.values, color=bar_colors, width=0.5,
-                               edgecolor=C['border'], linewidth=1.5)
-                    ax.set_title('Dataset Distribution', color=C['cyan'], pad=10)
-                    ax.grid(axis='y', alpha=0.3)
-                    st.pyplot(fig, use_container_width=True)
-                    plt.close()
-
-                # Chart 2: Red flag distribution
-                with chart_col2:
-                    fig, ax = plt.subplots(figsize=(5, 3.5), facecolor=C['bg'])
-                    if target_col and target_col in df_out.columns:
-                        real_flags = df_out[df_out[target_col]==0]['feat_red_flags']
-                        fake_flags = df_out[df_out[target_col]==1]['feat_red_flags']
-                        ax.hist(real_flags, bins=15, alpha=0.8, color=C['green'], label='REAL')
-                        ax.hist(fake_flags, bins=15, alpha=0.8, color=C['red'],   label='FAKE')
-                        ax.legend(facecolor=C['card'], edgecolor=C['border'], labelcolor=C['text'])
-                    ax.set_title('Red Flag Word Distribution', color=C['cyan'], pad=10)
-                    ax.set_xlabel('Red Flag Count')
-                    ax.grid(alpha=0.3)
-                    st.pyplot(fig, use_container_width=True)
-                    plt.close()
-
-                # Chart 3: Model comparison bar chart
-                fig, ax = plt.subplots(figsize=(11, 4), facecolor=C['bg'])
-                metrics = ['accuracy','f1','precision','recall','roc_auc']
-                names   = list(ml_results.keys())
-                x = np.arange(len(metrics))
-                w = 0.18
-                palette = [C['cyan'], C['red'], C['green'], C['purple']]
-                for i, (nm, d) in enumerate(ml_results.items()):
-                    ax.bar(x + i*w, [d[m] for m in metrics], w,
-                           label=nm, color=palette[i%4], alpha=0.85,
-                           edgecolor=C['bg'], linewidth=0.5)
-                ax.set_xticks(x + w*(len(names)-1)/2)
-                ax.set_xticklabels([m.upper().replace('_',' ') for m in metrics])
-                ax.set_ylim(0, 1.15)
-                ax.legend(facecolor=C['card'], edgecolor=C['border'],
-                          labelcolor=C['text'], loc='upper right', fontsize=8)
-                ax.set_title('Model Performance Comparison', color=C['cyan'], pad=10)
-                ax.grid(axis='y', alpha=0.3)
-                st.pyplot(fig, use_container_width=True)
-                plt.close()
-
-                # Chart 4: Confusion matrices
-                n = len(ml_results)
-                fig, axes = plt.subplots(1, n, figsize=(4.5*n, 4), facecolor=C['bg'])
-                if n == 1: axes = [axes]
-                cmap = matplotlib.colors.LinearSegmentedColormap.from_list(
-                    'c', [C['bg'], C['cyan']], N=256)
-                for ax, (nm, d) in zip(axes, ml_results.items()):
-                    sns.heatmap(d['cm'], annot=True, fmt='d', cmap=cmap, ax=ax,
-                                linewidths=1.5, linecolor=C['bg'], cbar=False,
-                                annot_kws={'size':13,'weight':'bold','color':C['text']})
-                    ax.set_title(f'{nm}\nF1={d["f1"]:.3f}', color=C['cyan'], fontsize=9)
-                    ax.set_xticklabels(['REAL','FAKE'], color=C['text'])
-                    ax.set_yticklabels(['REAL','FAKE'], color=C['text'], rotation=0)
-                    ax.set_xlabel('Predicted', color=C['muted'])
-                    ax.set_ylabel('Actual',    color=C['muted'])
-                plt.suptitle('Confusion Matrices', color=C['text'], fontsize=12, fontweight='bold')
-                plt.tight_layout()
-                st.pyplot(fig, use_container_width=True)
-                plt.close()
-
-                # Chart 5: Feature importance (Random Forest)
-                if 'Random Forest' in ml_results:
-                    rf_model = ml_results['Random Forest']['model']
-                    if hasattr(rf_model, 'feature_importances_'):
-                        imp = rf_model.feature_importances_
-                        top_idx = np.argsort(imp)[-15:]
-                        top_names = [feat_names[i] if i < len(feat_names) else f'f{i}' for i in top_idx]
-                        top_vals  = imp[top_idx]
-                        fig, ax = plt.subplots(figsize=(9, 5), facecolor=C['bg'])
-                        colors = plt.cm.plasma(np.linspace(0.3, 0.9, len(top_names)))
-                        ax.barh(top_names, top_vals, color=colors,
-                                edgecolor=C['border'], linewidth=0.8)
-                        ax.set_title('Top Features for Fake Job Detection (Random Forest)',
-                                     color=C['cyan'], pad=10)
-                        ax.set_xlabel('Importance Score', color=C['muted'])
-                        ax.grid(axis='x', alpha=0.3)
+                with st.expander("📈 Holdout-test charts", expanded=True):
+                    chart_col1, chart_col2 = st.columns(2)
+                    with chart_col1:
+                        counts = df_out[target_col].value_counts().sort_index()
+                        fig, ax = plt.subplots(figsize=(5, 3.5), facecolor=C["bg"])
+                        ax.bar(
+                            ["REAL" if label == 0 else "FAKE" for label in counts.index],
+                            counts.values,
+                            color=[C["green"] if label == 0 else C["red"] for label in counts.index],
+                            width=0.5,
+                            edgecolor=C["border"],
+                        )
+                        ax.set_title("Holdout-test class distribution", color=C["cyan"])
+                        ax.grid(axis="y", alpha=0.3)
                         st.pyplot(fig, use_container_width=True)
                         plt.close()
 
-        else:
-            st.info("ℹ️ No `fraudulent` label column found — showing rule-based predictions.")
+                    with chart_col2:
+                        fig, ax = plt.subplots(figsize=(5, 3.5), facecolor=C["bg"])
+                        for label, color, name in ((0, C["green"], "REAL"), (1, C["red"], "FAKE")):
+                            values = df_out.loc[df_out[target_col] == label, "feat_red_flags"]
+                            ax.hist(values, bins=15, alpha=0.75, color=color, label=name)
+                        ax.legend(facecolor=C["card"], edgecolor=C["border"], labelcolor=C["text"])
+                        ax.set_title("Holdout red-flag feature distribution", color=C["cyan"])
+                        ax.set_xlabel("Red flag count")
+                        ax.grid(alpha=0.3)
+                        st.pyplot(fig, use_container_width=True)
+                        plt.close()
 
-        # ── PREDICTION TABLE ──
-        st.markdown("#### 📋 Prediction Results")
-        display_cols = ['VERDICT', 'FAKE_PROBABILITY', 'feat_red_flags']
-        if 'title' in df_out.columns:        display_cols = ['title']       + display_cols
-        if 'location' in df_out.columns:     display_cols = display_cols    + ['location']
-        if 'employment_type' in df_out.columns: display_cols += ['employment_type']
+                    fig, ax = plt.subplots(figsize=(9, 3.5), facecolor=C["bg"])
+                    names = list(analysis["cv_f1"])
+                    ax.bar(
+                        names,
+                        [analysis["cv_f1"][name] for name in names],
+                        color=[C["cyan"], C["red"], C["green"], C["purple"]],
+                    )
+                    ax.set_ylim(0, 1)
+                    ax.set_ylabel("Mean CV F1")
+                    ax.set_title("Model selection (training folds only)", color=C["cyan"])
+                    ax.grid(axis="y", alpha=0.3)
+                    st.pyplot(fig, use_container_width=True)
+                    plt.close()
 
-        show_df = df_out[display_cols].copy()
-        show_df.columns = [c.replace('feat_red_flags','🚩 Red Flags')
-                            .replace('FAKE_PROBABILITY','Fake % ')
-                            .replace('VERDICT','Verdict')
-                            .replace('title','Job Title')
-                            .replace('location','Location')
-                            .replace('employment_type','Type')
-                           for c in show_df.columns]
+                    fig, ax = plt.subplots(figsize=(4.5, 4), facecolor=C["bg"])
+                    cmap = matplotlib.colors.LinearSegmentedColormap.from_list(
+                        "c", [C["bg"], C["cyan"]], N=256
+                    )
+                    sns.heatmap(
+                        metrics["confusion_matrix"],
+                        annot=True,
+                        fmt="d",
+                        cmap=cmap,
+                        ax=ax,
+                        linewidths=1.5,
+                        linecolor=C["bg"],
+                        cbar=False,
+                        annot_kws={"size": 13, "weight": "bold", "color": C["text"]},
+                    )
+                    ax.set_title(f"Holdout confusion matrix — {analysis['best_name']}", color=C["cyan"])
+                    ax.set_xticklabels(["REAL", "FAKE"], color=C["text"])
+                    ax.set_yticklabels(["REAL", "FAKE"], color=C["text"], rotation=0)
+                    ax.set_xlabel("Predicted")
+                    ax.set_ylabel("Actual")
+                    st.pyplot(fig, use_container_width=True)
+                    plt.close()
 
-        st.dataframe(show_df, use_container_width=True, height=420)
+                    pipeline = analysis["bundle"]["pipeline"]
+                    if analysis["best_name"] == "Random Forest":
+                        classifier = pipeline.named_steps["classifier"]
+                        names = pipeline.named_steps["preprocessor"].get_feature_names_out()
+                        importance = classifier.feature_importances_
+                        top = np.argsort(importance)[-15:]
+                        fig, ax = plt.subplots(figsize=(9, 5), facecolor=C["bg"])
+                        ax.barh(names[top], importance[top], color=C["purple"])
+                        ax.set_title("Selected Random Forest feature importance", color=C["cyan"])
+                        ax.grid(axis="x", alpha=0.3)
+                        st.pyplot(fig, use_container_width=True)
+                        plt.close()
+            else:
+                st.info(
+                    f"Predictions use the trained **{analysis['best_name']}** pipeline. "
+                    "Unlabeled data cannot provide evaluation metrics."
+                )
 
-        # ── EXPORT ──
-        st.markdown("#### 💾 Download Results")
-        csv_out = df_out.to_csv(index=False).encode()
-        st.download_button(
-            label="⬇️ Download Full Results CSV",
-            data=csv_out,
-            file_name="fake_job_results.csv",
-            mime="text/csv"
-        )
+            summary_columns = st.columns(4)
+            summary_columns[0].metric("📋 Listings analyzed", f"{total:,}")
+            summary_columns[1].metric("✅ Predicted real", f"{real_cnt:,}")
+            summary_columns[2].metric("🚨 Predicted fake", f"{fake_cnt:,}")
+            summary_columns[3].metric("⚠️ Risk score ≥70", f"{high_risk:,}")
+
+            st.markdown("#### 📋 Prediction Results")
+            display_cols = ["VERDICT", "FAKE_JOB_RISK_SCORE", "feat_red_flags"]
+            if "title" in df_out:
+                display_cols.insert(0, "title")
+            if "location" in df_out:
+                display_cols.append("location")
+            if "employment_type" in df_out:
+                display_cols.append("employment_type")
+            show_df = df_out[display_cols].copy()
+            show_df.columns = [
+                column.replace("feat_red_flags", "🚩 Red Flags")
+                .replace("FAKE_JOB_RISK_SCORE", "Fake Job Risk Score")
+                .replace("VERDICT", "Verdict")
+                .replace("title", "Job Title")
+                .replace("location", "Location")
+                .replace("employment_type", "Type")
+                for column in show_df.columns
+            ]
+            st.dataframe(show_df, use_container_width=True, height=420)
+            st.caption(
+                "The risk score is an uncalibrated model score, not a probability. "
+                "Labeled uploads show predictions for holdout-test rows only."
+            )
+            st.markdown("#### 💾 Download Results")
+            st.download_button(
+                label="⬇️ Download Results CSV",
+                data=df_out.to_csv(index=False).encode(),
+                file_name="fake_job_results.csv",
+                mime="text/csv",
+            )
 
 
 # ───────────────────────────────────────────
@@ -663,80 +513,41 @@ with tab2:
         check_clicked = st.button("🚨 CHECK NOW", use_container_width=True)
 
     if check_clicked:
-        if not job_title.strip() and not job_desc.strip():
-            st.warning("⚠️ Please enter a job title or description.")
+        if not any(value.strip() for value in (job_title, job_company, job_desc)):
+            st.warning("⚠️ Please enter a job title, company, or description.")
+        elif "trained_bundle" not in st.session_state:
+            st.warning("Upload a labeled CSV in Batch Analysis to train a model before checking a listing.")
         else:
-            combined = clean_text(f"{job_title} {job_company} {job_desc}")
-            found_flags   = [f for f in RED_FLAGS if f in combined]
-            exclaim_count = (job_title + job_desc).count('!')
-            is_short      = len(job_desc.split()) < 40
-            all_caps_pct  = sum(1 for c in job_title+job_desc if c.isupper()) / max(len(job_title+job_desc), 1)
-
-            score = min(
-                len(found_flags) * 18 +
-                min(exclaim_count * 5, 25) +
-                (20 if is_short and job_desc else 0) +
-                (15 if all_caps_pct > 0.2 else 0),
-                100
+            job = pd.DataFrame(
+                [{
+                    "title": job_title,
+                    "company_profile": job_company,
+                    "description": job_desc,
+                }]
             )
-
-            if score >= 60:
-                verdict, vcolor, icon = "🚨 LIKELY FAKE", "#FF4757", "🔴"
-            elif score >= 30:
-                verdict, vcolor, icon = "⚠️ SUSPICIOUS",  "#FFA502", "🟡"
+            try:
+                prediction = predict_jobs(st.session_state["trained_bundle"], job).iloc[0]
+            except ValueError as error:
+                st.error(str(error))
             else:
-                verdict, vcolor, icon = "✅ LIKELY REAL",  "#2ED573", "🟢"
-
-            # Result card
-            st.markdown(f"""
-            <div style='background:#161B22;border:2px solid {vcolor};border-radius:14px;
-                        padding:24px 28px;margin:16px 0;'>
-              <div style='font-size:1.6rem;font-weight:bold;color:{vcolor};margin-bottom:16px;'>
-                {icon} {verdict}
-              </div>
-              <div style='display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;margin-bottom:16px;'>
-                <div style='text-align:center;'>
-                  <div style='font-size:2.2rem;font-weight:bold;color:{vcolor};'>{score}</div>
-                  <div style='color:#8B949E;font-size:0.8rem;'>RISK SCORE / 100</div>
-                </div>
-                <div style='text-align:center;'>
-                  <div style='font-size:2.2rem;font-weight:bold;color:#FF4757;'>{len(found_flags)}</div>
-                  <div style='color:#8B949E;font-size:0.8rem;'>RED FLAGS FOUND</div>
-                </div>
-                <div style='text-align:center;'>
-                  <div style='font-size:2.2rem;font-weight:bold;color:#FFA502;'>{exclaim_count}</div>
-                  <div style='color:#8B949E;font-size:0.8rem;'>EXCLAMATION MARKS</div>
-                </div>
-              </div>
-              <div style='background:#0D1117;border-radius:6px;height:12px;overflow:hidden;margin-bottom:16px;'>
-                <div style='background:{vcolor};height:100%;width:{score}%;transition:width 1s;'></div>
-              </div>
-              <div style='margin-top:12px;'>
-                <span style='color:#8B949E;font-size:0.85rem;'>🚩 Red Flag Keywords Detected:</span><br>
-                <div style='margin-top:8px;'>
-            """, unsafe_allow_html=True)
-
-            if found_flags:
-                flags_html = ''.join([
-                    f"<span style='background:rgba(255,71,87,0.15);color:#FF4757;"
-                    f"border:1px solid rgba(255,71,87,0.3);border-radius:4px;"
-                    f"padding:2px 10px;margin:3px;display:inline-block;font-size:0.8rem;'>"
-                    f"🚩 {f}</span>" for f in found_flags
-                ])
-            else:
-                flags_html = "<span style='color:#2ED573;'>None detected ✅</span>"
-
-            st.markdown(f"""
-                {flags_html}
-                </div>
-              </div>
-              <div style='border-top:1px solid #30363D;margin-top:16px;padding-top:12px;
-                          color:#8B949E;font-size:0.8rem;'>
-                Short Description: {'⚠️ Yes' if is_short and job_desc else '✅ No'} &nbsp;|&nbsp;
-                Excessive Caps: {'⚠️ Yes' if all_caps_pct > 0.2 else '✅ No'}
-              </div>
-            </div>
-            """, unsafe_allow_html=True)
+                is_fake = int(prediction["PREDICTION"]) == 1
+                verdict = "🚨 FAKE" if is_fake else "✅ REAL"
+                color = C["red"] if is_fake else C["green"]
+                combined = clean_text(f"{job_title} {job_company} {job_desc}")
+                found_flags = [flag for flag in RED_FLAGS if flag in combined]
+                st.markdown(
+                    f"<h3 style='color:{color};'>{verdict}</h3>",
+                    unsafe_allow_html=True,
+                )
+                result_columns = st.columns(2)
+                result_columns[0].metric("Fake Job Risk Score", f"{prediction['FAKE_JOB_RISK_SCORE']:.1f}/100")
+                result_columns[1].metric("Red flags detected", len(found_flags))
+                st.progress(float(prediction["FAKE_JOB_RISK_SCORE"]) / 100)
+                st.caption(
+                    "The risk score is an uncalibrated model score, not a probability."
+                )
+                if found_flags:
+                    st.markdown("Detected phrases: " + ", ".join(found_flags))
 
 
 # ───────────────────────────────────────────
@@ -754,13 +565,13 @@ with tab3:
         <div>
           <div style='color:#FFA502;font-weight:bold;margin-bottom:10px;'>📊 ML PIPELINE STEPS</div>
           <div style='color:#8B949E;font-size:0.83rem;line-height:2;'>
-            <b style='color:#00D9FF;'>1. Text Cleaning</b> — Remove HTML, URLs, noise<br>
-            <b style='color:#00D9FF;'>2. Feature Engineering</b> — Extract 300+ text + numeric features<br>
-            <b style='color:#00D9FF;'>3. TF-IDF Vectorization</b> — Convert text to ML-ready format<br>
-            <b style='color:#00D9FF;'>4. SMOTE Balancing</b> — Fix class imbalance synthetically<br>
-            <b style='color:#00D9FF;'>5. Train 4 Models</b> — RF, XGBoost, LR, GradBoost<br>
-            <b style='color:#00D9FF;'>6. Ensemble Vote</b> — Best model selected by F1 score<br>
-            <b style='color:#00D9FF;'>7. Predict + Score</b> — Label each listing with % fake probability
+            <b style='color:#00D9FF;'>1. Split data</b> — Stratified holdout before fitting preprocessing<br>
+            <b style='color:#00D9FF;'>2. Build features</b> — Consistent text and structured features<br>
+            <b style='color:#00D9FF;'>3. Transform</b> — Train-fitted TF-IDF, imputers, and one-hot encoding<br>
+            <b style='color:#00D9FF;'>4. Compare models</b> — Stratified training-only cross-validation F1<br>
+            <b style='color:#00D9FF;'>5. Select one model</b> — No ensemble vote; class weighting for imbalance<br>
+            <b style='color:#00D9FF;'>6. Evaluate once</b> — Report metrics on untouched holdout test data<br>
+            <b style='color:#00D9FF;'>7. Predict + score</b> — One fitted pipeline; uncalibrated risk score
           </div>
         </div>
 
