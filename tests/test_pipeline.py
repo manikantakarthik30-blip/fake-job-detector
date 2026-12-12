@@ -11,6 +11,8 @@ from ml_pipeline import (
     load_csv,
     predict_jobs,
     validate_labels,
+    FoldAwareXGBClassifier,
+    FoldAwareGradientBoostingClassifier,
 )
 
 
@@ -140,3 +142,21 @@ def test_unlabeled_csv_requires_and_uses_a_trained_model():
     analysis = analyze_csv(unlabeled, bundle)
     assert len(analysis["predictions"]) == 1
     assert analysis["holdout_metrics"] is None
+
+
+
+def test_xgboost_imbalance_weight_uses_current_fit_labels():
+    estimator = FoldAwareXGBClassifier(n_estimators=2, max_depth=2)
+    features = np.array([[0.0], [1.0], [2.0], [3.0], [4.0], [5.0]])
+    labels = np.array([0, 0, 0, 0, 1, 1])
+    estimator.fit(features, labels)
+    assert estimator.scale_pos_weight_ == pytest.approx(2.0)
+
+
+def test_gradient_boosting_weights_are_balanced_per_fit_partition():
+    estimator = FoldAwareGradientBoostingClassifier(n_estimators=2, max_depth=1)
+    features = np.array([[0.0], [1.0], [2.0], [3.0], [4.0], [5.0]])
+    labels = np.array([0, 0, 0, 0, 1, 1])
+    estimator.fit(features, labels)
+    assert estimator.sample_weight_[labels == 0].mean() == pytest.approx(0.75)
+    assert estimator.sample_weight_[labels == 1].mean() == pytest.approx(1.5)
