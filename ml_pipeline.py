@@ -29,7 +29,7 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder
-from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.base import BaseEstimator, ClassifierMixin, TransformerMixin
 from xgboost import XGBClassifier
 
 TARGET_COLUMNS = (
@@ -75,6 +75,90 @@ RED_FLAGS = (
     "part time", "work at home", "home based",
 )
 MIN_MINORITY_SAMPLES = 7
+
+
+class FoldAwareXGBClassifier(ClassifierMixin, BaseEstimator):
+    """Compute XGBoost's positive-class weight from each fit partition."""
+
+    def __init__(
+        self,
+        n_estimators: int = 100,
+        max_depth: int = 4,
+        learning_rate: float = 0.1,
+        eval_metric: str = "logloss",
+        random_state: int = 42,
+        n_jobs: int = 1,
+        verbosity: int = 0,
+    ) -> None:
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.learning_rate = learning_rate
+        self.eval_metric = eval_metric
+        self.random_state = random_state
+        self.n_jobs = n_jobs
+        self.verbosity = verbosity
+
+    def fit(self, X: Any, y: Any) -> "FoldAwareXGBClassifier":
+        labels = np.asarray(y, dtype=int)
+        positive = int(np.count_nonzero(labels == 1))
+        negative = int(np.count_nonzero(labels == 0))
+        if positive == 0 or negative == 0:
+            raise ValueError("XGBoost training requires both classes.")
+        self.classes_ = np.array([0, 1])
+        self.scale_pos_weight_ = negative / positive
+        self.estimator_ = XGBClassifier(
+            n_estimators=self.n_estimators,
+            max_depth=self.max_depth,
+            learning_rate=self.learning_rate,
+            scale_pos_weight=self.scale_pos_weight_,
+            eval_metric=self.eval_metric,
+            random_state=self.random_state,
+            n_jobs=self.n_jobs,
+            verbosity=self.verbosity,
+        )
+        self.estimator_.fit(X, labels)
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        return self.estimator_.predict(X)
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        return self.estimator_.predict_proba(X)
+
+
+class FoldAwareGradientBoostingClassifier(ClassifierMixin, BaseEstimator):
+    """Apply balanced sample weights calculated from each fit partition."""
+
+    def __init__(
+        self,
+        n_estimators: int = 100,
+        max_depth: int = 2,
+        random_state: int = 42,
+    ) -> None:
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.random_state = random_state
+
+    def fit(self, X: Any, y: Any) -> "FoldAwareGradientBoostingClassifier":
+        labels = np.asarray(y, dtype=int)
+        self.classes_ = np.array([0, 1])
+        self.sample_weight_ = compute_sample_weight(
+            class_weight="balanced",
+            y=labels,
+        )
+        self.estimator_ = GradientBoostingClassifier(
+            n_estimators=self.n_estimators,
+            max_depth=self.max_depth,
+            random_state=self.random_state,
+        )
+        self.estimator_.fit(X, labels, sample_weight=self.sample_weight_)
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        return self.estimator_.predict(X)
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        return self.estimator_.predict_proba(X)
 
 
 def clean_text(text: Any) -> str:
@@ -221,7 +305,7 @@ def _make_preprocessor() -> ColumnTransformer:
     )
 
 
-def _make_models(positive_weight: float) -> dict[str, Any]:
+def _make_models() -> dict[str, Any]:
     return {
         "Random Forest": RandomForestClassifier(
             n_estimators=150,
@@ -230,28 +314,14 @@ def _make_models(positive_weight: float) -> dict[str, Any]:
             random_state=42,
             n_jobs=1,
         ),
-        "XGBoost": XGBClassifier(
-            n_estimators=100,
-            max_depth=4,
-            learning_rate=0.1,
-            scale_pos_weight=positive_weight,
-            eval_metric="logloss",
-            random_state=42,
-            n_jobs=1,
-            verbosity=0,
-        ),
+        "XGBoost": FoldAwareXGBClassifier(),
         "Logistic Regression": LogisticRegression(
             max_iter=1000,
             class_weight="balanced",
             random_state=42,
         ),
-        "Gradient Boosting": GradientBoostingClassifier(
-            n_estimators=100,
-            max_depth=2,
-            random_state=42,
-        ),
+        "Gradient Boosting": FoldAwareGradientBoostingClassifier(),
     }
-
 
 def _make_pipeline(estimator: Any, dense_estimator: bool = False) -> Pipeline:
     steps = [
@@ -313,8 +383,7 @@ def fit_and_evaluate(dataframe: pd.DataFrame) -> dict[str, Any]:
 
     folds = min(5, train_minority)
     cv = StratifiedKFold(n_splits=folds, shuffle=True, random_state=42)
-    counts = np.bincount(train_labels, minlength=2)
-    models = _make_models(positive_weight=counts[0] / counts[1])
+    models = _make_models()
     cv_f1: dict[str, float] = {}
     for name, estimator in models.items():
         candidate = _make_pipeline(estimator, dense_estimator=name == "Gradient Boosting")
