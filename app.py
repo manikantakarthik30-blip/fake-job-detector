@@ -336,7 +336,7 @@ with tab1:
             total = len(df_out)
             fake_cnt = int((df_out["PREDICTION"] == 1).sum())
             real_cnt = total - fake_cnt
-            high_risk = int((df_out["FAKE_JOB_RISK_SCORE"] >= 70).sum())
+            average_risk_score = float(df_out["FAKE_JOB_RISK_SCORE"].mean())
             labeled = analysis["holdout_metrics"] is not None
 
             if labeled:
@@ -455,7 +455,10 @@ with tab1:
             summary_columns[0].metric("📋 Listings analyzed", f"{total:,}")
             summary_columns[1].metric("✅ Predicted real", f"{real_cnt:,}")
             summary_columns[2].metric("🚨 Predicted fake", f"{fake_cnt:,}")
-            summary_columns[3].metric("⚠️ Risk score ≥70", f"{high_risk:,}")
+            summary_columns[3].metric(
+                "Average model risk score",
+                f"{average_risk_score:.1f}/100",
+            )
 
             st.markdown("#### 📋 Prediction Results")
             display_cols = ["VERDICT", "FAKE_JOB_RISK_SCORE", "feat_red_flags"]

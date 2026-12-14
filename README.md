@@ -27,7 +27,7 @@ The bundled `archive.zip` contains the original fake-job-postings CSV dataset; i
 1. Validate the CSV, target labels, and job text.
 2. Split labeled rows into stratified training and untouched holdout-test sets.
 3. Use a scikit-learn pipeline and `ColumnTransformer` to fit TF-IDF, imputers, and categorical one-hot encoding inside training folds only. Unseen categories are ignored safely at inference.
-4. Compare Random Forest, XGBoost, Logistic Regression, and Gradient Boosting with stratified cross-validation on training rows. Use class weighting rather than resampling.
+4. Compare Random Forest, XGBoost, Logistic Regression, and Gradient Boosting with stratified cross-validation on training rows. Use class weighting rather than resampling; XGBoost positive-class scaling and Gradient Boosting sample weights are recalculated inside each model fit, including each cross-validation fold.
 5. Select the model with the highest mean cross-validation F1 and refit it on the training subset.
 6. Evaluate that selected model once on the untouched test set. Predictions shown for a labeled upload are holdout predictions only; training predictions are not presented as evaluation.
 7. Reuse the same fitted feature and model pipeline for single-job and unlabeled batch inference.
