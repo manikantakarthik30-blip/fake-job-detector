@@ -30,6 +30,7 @@ from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder
 from sklearn.base import BaseEstimator, ClassifierMixin, TransformerMixin
+from sklearn.utils.class_weight import compute_sample_weight
 from xgboost import XGBClassifier
 
 TARGET_COLUMNS = (
