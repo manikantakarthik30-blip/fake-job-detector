@@ -291,7 +291,7 @@ with tab_upload:
     )
     uploaded = st.file_uploader(
         "Choose a CSV or Excel file",
-        type=["csv", "xlsx", "xls"],
+        type=["csv", "xlsx"],
         accept_multiple_files=False,
         help="Supported formats: .csv, .xlsx and .xls",
     )
